@@ -2,7 +2,8 @@
 # app.py
 
 import os
-from flask import Flask, request, render_template, redirect, url_for, flash, jsonify
+import uuid, time
+from flask import Flask, request, render_template, redirect, url_for, flash, jsonify, g
 from config import SQLALCHEMY_DATABASE_URI, SQLALCHEMY_TRACK_MODIFICATIONS
 from models import db, User, Message, Session
 from rsa_utils import rsa_encrypt, generate_rsa_keys, rsa_decrypt
@@ -10,6 +11,26 @@ from caesar_utils import caesar_encrypt, caesar_decrypt
 import random
 
 app = Flask(__name__)
+
+@app.before_request
+def _req_start():
+    g.request_id = request.headers.get("X-Request-ID", str(uuid.uuid4()))
+    g.t0 = time.perf_counter()
+
+@app.after_request
+def _req_end(resp):
+    resp.headers["X-Request-ID"] = g.request_id
+    return resp
+
+def json_error(code: str, message: str, http: int = 400):
+    return jsonify({
+        "error": {
+            "code": code,
+            "message": message,
+            "request_id": getattr(g, "request_id", None)
+        }
+    }), http
+
 app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "dev") 
 # set up DB config from config.py
 app.config['SQLALCHEMY_DATABASE_URI'] = SQLALCHEMY_DATABASE_URI
