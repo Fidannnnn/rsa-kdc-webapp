@@ -319,3 +319,5 @@ def read_messages():
     # GET request or fallback → start at step 1
     return render_template("read_messages.html", step=1)
 
+from api import api as api_bp
+app.register_blueprint(api_bp)
