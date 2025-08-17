@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+
+{% block title %}Read Messages{% endblock %}
+
+{% block content %}
+<h2 class="mb-4">📬 Read Messages</h2>
+
+{% if step == 1 %}
+<!-- Step 1: Enter your username -->
+<form method="POST" class="card p-4 shadow-sm">
+    <div class="mb-3">
+        <label for="username" class="form-label">Your Username:</label>
+        <input type="text" name="username" class="form-control" required>
+    </div>
+    <button type="submit" class="btn btn-primary w-100">Next</button>
+</form>
+
+{% elif step == 2 %}
+<!-- Step 2: Choose sender -->
+<form method="POST" class="card p-4 shadow-sm">
+    <input type="hidden" name="username" value="{{ username }}">
+
+    <div class="mb-3">
+        <label for="from_user" class="form-label">Select who messaged you:</label>
+        <select name="from_user" class="form-select" required>
+            {% for sender in senders %}
+                <option value="{{ sender }}">{{ sender }}</option>
+            {% endfor %}
+        </select>
+    </div>
+
+    <button type="submit" class="btn btn-success w-100">Continue</button>
+</form>
+
+{% elif step == 3 %}
+<!-- Step 3: Choose session + decrypt -->
+<form method="POST" class="card p-4 shadow-sm">
+    <input type="hidden" name="username" value="{{ username }}">
+    <input type="hidden" name="from_user" value="{{ from_user }}">
+
+    <div class="mb-3">
+        <label for="session_label" class="form-label">Select Session:</label>
+        <select name="session_label" class="form-select" required>
+            {% for label in session_labels %}
+                <option value="{{ label }}">{{ label }}</option>
+            {% endfor %}
+        </select>
+    </div>
+
+    <div class="mb-3">
+        <label for="d" class="form-label">Your Private Key (d):</label>
+        <input type="number" name="d" class="form-control" required>
+    </div>
+
+    <button type="submit" class="btn btn-success w-100">View Messages</button>
+</form>
+
+{% elif step == 4 %}
+<!-- Step 4: Show decrypted messages -->
+<h4>🗝️ Decrypted Messages in "{{ session_label }}"</h4>
+<ul class="list-group mt-3">
+    {% for msg in messages_list %}
+        <li class="list-group-item">
+            <strong>Encrypted:</strong> {{ msg.encrypted }}<br>
+            <strong>Decrypted:</strong> {{ msg.decrypted }}
+        </li>
+    {% endfor %}
+</ul>
+<a href="{{ url_for('read_messages') }}" class="btn btn-secondary mt-4">🔄 Start Over</a>
+{% endif %}
+
+{% endblock %}
