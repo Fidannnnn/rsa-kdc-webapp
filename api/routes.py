@@ -1,8 +1,8 @@
 from . import api
-import json, time
+import json, time, os
 
 from rsa_utils import generate_rsa_keys
-from flask import request, jsonify, make_response
+from flask import request, jsonify, make_response, current_app
 from models import db, User, Session, Message
 from rsa_utils import rsa_encrypt, rsa_decrypt
 from caesar_utils import caesar_encrypt, caesar_decrypt
@@ -659,3 +659,54 @@ def debug_whoami():
     if not tok:
         return json_error("unauthorized", "missing or invalid bearer token", 401)
     return jsonify({"user": tok.user_name}), 200
+
+@api.post("/admin/seed")
+def admin_seed():
+    # very simple guard
+    if request.headers.get("X-Seed-Token") != os.environ.get("SEED_TOKEN"):
+        return jsonify({"error": "forbidden"}), 403
+
+    # Parse optional JSON body or query params
+    # defaults kept small to avoid long blocking requests
+    params = request.get_json(silent=True) or {}
+    total_messages   = int(params.get("total_messages")   or request.args.get("total_messages")   or 200)
+    total_users      = int(params.get("total_users")      or request.args.get("total_users")      or 10)
+    sessions_per     = int(params.get("sessions_per_pair")or request.args.get("sessions_per_pair")or 2)
+    batch_size       = int(params.get("batch_size")       or request.args.get("batch_size")       or 1000)
+
+    try:
+        # Import here so normal app startup doesn't import seeder every time
+        from ops import seed_messages as sm
+
+        # If seeder expects to manage app_context itself, great.
+        # If not, this also works safely:
+        with current_app.app_context():
+            if hasattr(sm, "run"):
+                sm.run(
+                    total_messages=total_messages,
+                    total_users=total_users,
+                    sessions_per_pair=sessions_per,
+                    batch_size=batch_size,
+                )
+            else:
+                return jsonify({"error":"seed_messages.run() not found"}), 500
+
+        # quick counts to return
+        from models import User, Session, Message, db
+        users = db.session.query(User).count()
+        sessions = db.session.query(Session).count()
+        messages = db.session.query(Message).count()
+
+        return jsonify({
+            "ok": True,
+            "params": {
+                "total_messages": total_messages,
+                "total_users": total_users,
+                "sessions_per_pair": sessions_per,
+                "batch_size": batch_size
+            },
+            "counts": {"users": users, "sessions": sessions, "messages": messages}
+        }), 201
+
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
