@@ -1,6 +1,6 @@
 # RSA–KDC Web App
 
-> **Developer‑focused README** for your CV/portfolio project. This documents the real code you shared (UI + API + models + ops + templates) and your Render deployment (Postgres + Redis). Security caveats are called out since the crypto is intentionally educational.
+https://rsa-kdc-webapp-1.onrender.com/
 
 ---
 
