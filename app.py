@@ -55,8 +55,8 @@ limiter.limit("100 per minute")(api_bp)
 app.register_blueprint(api_bp, url_prefix="/api")
 
 # UI blueprint
-from ui import ui as ui_bp
-app.register_blueprint(ui_bp)
+#from ui import ui as ui_bp
+#app.register_blueprint(ui_bp)
 
 # ----------------------------
 # Request ID + simple logging
