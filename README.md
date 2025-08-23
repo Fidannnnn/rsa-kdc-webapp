@@ -280,11 +280,8 @@ Bootstrap UI with a top navbar (`base.html`). Pages:
 - User key export/import flows.
 - Dockerfile + devcontainer.
 
-## License
-MIT (or add a different license file if you prefer).
-
 ---
 
 ### Maintainer
-- **Fidan Alizada** — add GitHub/contact link.
+- **Fidan Alizada**
 
