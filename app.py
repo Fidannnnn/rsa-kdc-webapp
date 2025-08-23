@@ -1,344 +1,98 @@
-# flask py
 # app.py
-
-import os
-import uuid, time
-from flask import Flask, request, render_template, redirect, url_for, flash, jsonify, g
+import redis, os, uuid, time, logging, json
+from flask import Flask, request, jsonify, g, render_template
+from werkzeug.middleware.proxy_fix import ProxyFix
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
+#from extensions import limiter              
+from helpers import json_error, log_event 
 from config import SQLALCHEMY_DATABASE_URI, SQLALCHEMY_TRACK_MODIFICATIONS
-from models import db, User, Message, Session
-from rsa_utils import rsa_encrypt, generate_rsa_keys, rsa_decrypt
-from caesar_utils import caesar_encrypt, caesar_decrypt
-import random
+from models import db, User 
+# NOTE: Your API endpoints are in api/routes.py; we just register the blueprint below.
 
+# ----------------------------
+# Create app + core config
+# ----------------------------
 app = Flask(__name__)
+app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "dev")
+app.config["SQLALCHEMY_DATABASE_URI"] = SQLALCHEMY_DATABASE_URI
+app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = SQLALCHEMY_TRACK_MODIFICATIONS
+app.config["RATELIMIT_HEADERS_ENABLED"] = True
+app.config["RATELIMIT_ENABLED"] = True 
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1) 
 
-@app.before_request
-def _req_start():
-    g.request_id = request.headers.get("X-Request-ID", str(uuid.uuid4()))
-    g.t0 = time.perf_counter()
-
-@app.after_request
-def _req_end(resp):
-    resp.headers["X-Request-ID"] = g.request_id
-    return resp
-
-def json_error(code: str, message: str, http: int = 400):
-    return jsonify({
-        "error": {
-            "code": code,
-            "message": message,
-            "request_id": getattr(g, "request_id", None)
-        }
-    }), http
-
-app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "dev") 
-# set up DB config from config.py
-app.config['SQLALCHEMY_DATABASE_URI'] = SQLALCHEMY_DATABASE_URI
-app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = SQLALCHEMY_TRACK_MODIFICATIONS
-
-# bind SQLAlchemy to the app
+# ----------------------------
+# DB init
+# ----------------------------
 db.init_app(app)
 
-# create tables in DB if they don’t exist yet
-with app.app_context():
-    db.create_all()
+# ----------------------------
+# Rate limiting
+# ----------------------------
+def rate_limit_key():
+    token = request.headers.get("Authorization", "").replace("Bearer ", "").strip()
+    return token or get_remote_address()
 
-# test: show all users + their public keys
-with app.app_context():
-    users = User.query.all()
-    for user in users:
-        print(user.name, user.e, user.n)
+limiter = Limiter(                       # create it here
+    key_func=rate_limit_key,
+    storage_uri=os.environ.get("REDIS_URL", "memory://"),
+    default_limits=[],                   # no app-wide default
+    headers_enabled=True,                # force headers on
+    auto_check=True,                     # ensure checks run
+)
+limiter.init_app(app) 
+#print("APP limiter id:", id(limiter))
 
-# sanity check route — loads home page just to make sure everything's alive
+REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
+rds = redis.from_url(REDIS_URL, decode_responses=True)
+
+# ----------------------------
+# Register the API blueprint
+# ----------------------------
+# The blueprint object "api" is created in api/__init__.py, and routes are in api/routes.py
+from api import api as api_bp
+limiter.limit("100 per minute")(api_bp)
+app.register_blueprint(api_bp)
+
+# ----------------------------
+# Request ID + simple logging
+# ----------------------------
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("app")
+
+@app.before_request
+def _set_req_id_and_timer():
+    g.request_id = str(uuid.uuid4())
+    g._t0 = time.time()
+
+@app.after_request
+def _add_req_id(resp):
+    resp.headers["X-Request-ID"] = g.get("request_id", "")
+    return resp
+
+
+# ----------------------------
+# UI/home (optional)
+# ----------------------------
 @app.route("/")
 def home():
-    return render_template("home.html")
-
-# Register Page (GET + POST)
-@app.route("/register", methods=["GET", "POST"])
-def register():
-    if request.method == "POST":
-        # get the name user typed in
-        name = request.form.get("name")
-
-        # if name is empty, just tell them to type smth
-        if not name:
-            flash("⚠️ Please enter your name.")
-            return render_template("register.html")
-
-        # check if the name is already in the DB
-        if User.query.filter_by(name=name).first():
-            flash("⚠️ User already exists!")
-            return render_template("register.html")
-
-        # generate RSA keys for the new user
-        keys = generate_rsa_keys()
-        e = keys['e']     # public exponent
-        d = keys['d']     # private key (only shown to user)
-        n = keys['n']     # modulus
-
-        # save only what's public to DB (name, e, n)
-        new_user = User(name=name, e=e, n=n)
-        db.session.add(new_user)
-        db.session.commit()
-
-        # show success msg + the keys to user
-        flash(f"✅ Registered user: {name}")
-        return render_template("register.html", d=d, e=e, n=n, generated=True)
-
-    # if GET request, just show the register page
-    return render_template("register.html")
+    # if you have templates/home.html, render it; otherwise return a plain OK
+    try:
+        return render_template("home.html")
+    except Exception:
+        return "OK", 200
 
 
-@app.route("/create-session", methods=["GET", "POST"])
-def create_session():
-    if request.method == "POST":
-        # get all form values
-        from_user = request.form.get("from_user")
-        to_user = request.form.get("to_user")
-        session_label = request.form.get("session_label")
-
-        # check if any field is missing
-        if not from_user or not to_user or not session_label:
-            flash("⚠️ Please fill out all fields.")
-            return render_template("create_session.html")
-
-        # no messaging yourself bruh
-        if from_user == to_user:
-            flash("⚠️ Cannot create a session with yourself.")
-            return render_template("create_session.html")
-
-        # find sender + receiver in DB
-        sender = User.query.filter_by(name=from_user).first()
-        receiver = User.query.filter_by(name=to_user).first()
-
-        # if one doesn’t exist, abort
-        if not sender or not receiver:
-            flash("❌ One or both users were not found.")
-            return render_template("create_session.html")
-
-        # check if a session with this label already exists
-        existing = Session.query.filter_by(
-            from_user=from_user,
-            to_user=to_user,
-            label=session_label
-        ).first()
-        if existing:
-            flash("⚠️ A session with this label already exists.")
-            return render_template("create_session.html")
-
-        # generate a Caesar key (just a number between 0-25)
-        session_key = random.randint(0, 25)
-
-        # encrypt the Caesar key for both users using their public RSA keys
-        encrypted_for_sender = rsa_encrypt(session_key, sender.e, sender.n)
-        encrypted_for_receiver = rsa_encrypt(session_key, receiver.e, receiver.n)
-
-        # save this session to the DB
-        new_session = Session(
-            from_user=from_user,
-            to_user=to_user,
-            label=session_label,
-            encrypted_for_sender=encrypted_for_sender,
-            encrypted_for_receiver=encrypted_for_receiver
-        )
-        db.session.add(new_session)
-        db.session.commit()
-
-        # show both encrypted keys (for debugging or just info)
-        encrypted_keys = {
-            from_user: encrypted_for_sender,
-            to_user: encrypted_for_receiver
-        }
-
-        flash(f"✅ Session created! Caesar key encrypted below.")
-        return render_template("create_session.html",
-                               from_user=from_user,
-                               to_user=to_user,
-                               session_label=session_label,
-                               encrypted_keys=encrypted_keys)
-
-    # GET request → just show the session creation form
-    return render_template("create_session.html")
+# ----------------------------
+# Create tables (dev convenience)
+# ----------------------------
+with app.app_context():
+    db.create_all()
+    # quick console dump to confirm DB wired
 
 
-@app.route("/send-message", methods=["GET", "POST"])
-def send_message():
-    if request.method == "POST":
-        # get all inputs from form
-        username = request.form.get("username")
-        d = request.form.get("d")  # private key
-        target_user = request.form.get("target_user")
-        session_label = request.form.get("session_label")
-        plaintext = request.form.get("plaintext")
-
-        # Step 1: User just entered name and private key, nothing else yet
-        if username and d and not target_user:
-            user = User.query.filter_by(name=username).first()
-            if not user:
-                flash("❌ User not found.")
-                return render_template("send_message.html", step=1)
-
-            # get all users this person has sessions with (both directions)
-            partners = db.session.query(Session.to_user).filter_by(from_user=username).distinct().all()
-            from_other_side = db.session.query(Session.from_user).filter_by(to_user=username).distinct().all()
-            all_users = list(set([p[0] for p in partners + from_other_side if p[0] != username]))
-
-            # show them list of possible users to message
-            return render_template("send_message.html", step=2, username=username, d=d, users=all_users)
-
-        # User picked who to message, but not the session label yet
-        elif username and d and target_user and not session_label:
-            session_labels_raw = db.session.query(Session.label).filter(
-                ((Session.from_user == username) & (Session.to_user == target_user)) |
-                ((Session.from_user == target_user) & (Session.to_user == username))
-            ).distinct().all()
-            session_labels = [row[0] for row in session_labels_raw]
-
-            # show all labels (in case they have multiple sessions)
-            return render_template("send_message.html", step=2, username=username, d=d,
-                                   users=[], target_user=target_user, session_labels=session_labels)
-
-        # Step 2 done: user selected target + label → time to decrypt Caesar key
-        elif username and d and target_user and session_label and not plaintext:
-            session = Session.query.filter(
-                ((Session.from_user == username) & (Session.to_user == target_user)) |
-                ((Session.from_user == target_user) & (Session.to_user == username)),
-                Session.label == session_label
-            ).first()
-
-            if not session:
-                flash("❌ Session not found.")
-                return render_template("send_message.html", step=1)
-
-            try:
-                d = int(d)  # private key as int
-                user = User.query.filter_by(name=username).first()
-                # get correct encrypted key based on direction of session
-                enc_key = session.encrypted_for_sender if session.from_user == username else session.encrypted_for_receiver
-                # decrypt Caesar key with RSA
-                caesar_key = rsa_decrypt(enc_key, d, user.n)
-
-                # now we’re ready to write the message
-                return render_template("send_message.html", step=3, username=username, d=d,
-                                       target_user=target_user, session_label=session_label, caesar_key=caesar_key)
-            except Exception as e:
-                flash(f"❌ Failed to decrypt session key: {e}")
-                return render_template("send_message.html", step=1)
-
-        # Step 3: all set, user wrote message → encrypt and store it
-        elif username and target_user and session_label and plaintext and d:
-            msg = caesar_encrypt(plaintext, int(request.form.get("caesar_key")))
-            new_msg = Message(sender=username, receiver=target_user,
-                              encrypted_text=msg, session_label=session_label)
-            db.session.add(new_msg)
-            db.session.commit()
-            flash("✅ Message sent!")
-            return redirect(url_for('send_message'))
-
-        # fallback → something’s missing or not right
-        flash("⚠️ Please fill out required fields.")
-        return render_template("send_message.html", step=1)
-
-    # GET request → just load step 1
-    return render_template("send_message.html", step=1)
-
-
-
-
-@app.route("/read-messages", methods=["GET", "POST"])
-def read_messages():
-    if request.method == "POST":
-        username = request.form.get("username")
-        from_user = request.form.get("from_user")
-        session_label = request.form.get("session_label")
-        d = request.form.get("d")  # private RSA key
-
-        # Step 1 → Step 2: user entered their name
-        if username and not from_user:
-            user = User.query.filter_by(name=username).first()
-            if not user:
-                flash("❌ User not found.")
-                return render_template("read_messages.html", step=1)
-
-            # get all people who sent this user a message
-            senders_raw = db.session.query(Message.sender).filter_by(receiver=username).distinct().all()
-            senders = [s[0] for s in senders_raw]
-
-            if not senders:
-                flash("📭 No messages found.")
-                return render_template("read_messages.html", step=1)
-
-            # show list of users who sent msgs
-            return render_template("read_messages.html", step=2, username=username, senders=senders)
-
-        # Step 2 → Step 3: user picked a sender, now show session labels
-        elif username and from_user and not session_label:
-            sessions = Session.query.filter(
-                ((Session.from_user == username) & (Session.to_user == from_user)) |
-                ((Session.from_user == from_user) & (Session.to_user == username))
-            ).all()
-
-            labels = [s.label for s in sessions]
-
-            if not labels:
-                flash("❌ No session found between you and this user.")
-                return render_template("read_messages.html", step=2, username=username, senders=[from_user])
-
-            # show session label options
-            return render_template("read_messages.html", step=3,
-                                   username=username, from_user=from_user,
-                                   session_labels=labels)
-
-        # Step 3 → Step 4: user picked label, now we decrypt messages
-        elif username and from_user and session_label and d:
-            user = User.query.filter_by(name=username).first()
-            if not user:
-                flash("❌ User not found.")
-                return render_template("read_messages.html", step=1)
-
-            # find the session based on label + who it’s with
-            session = Session.query.filter_by(label=session_label).filter(
-                ((Session.from_user == username) & (Session.to_user == from_user)) |
-                ((Session.from_user == from_user) & (Session.to_user == username))
-            ).first()
-
-            if not session:
-                flash("❌ Session not found.")
-                return render_template("read_messages.html", step=3,
-                                       username=username, from_user=from_user, session_labels=[])
-
-            try:
-                d = int(d)  # make sure key is int
-                # get the correct encrypted Caesar key based on direction
-                enc_key = session.encrypted_for_sender if session.from_user == username else session.encrypted_for_receiver
-                caesar_key = rsa_decrypt(enc_key, d, user.n)
-
-                # get all messages from sender for this session
-                msgs = Message.query.filter_by(receiver=username, sender=from_user, session_label=session_label).all()
-                messages_list = []
-
-                # decrypt them one by one
-                for msg in msgs:
-                    decrypted = caesar_decrypt(msg.encrypted_text, caesar_key)
-                    messages_list.append({
-                        "encrypted": msg.encrypted_text,
-                        "decrypted": decrypted
-                    })
-
-                # show the messages
-                return render_template("read_messages.html", step=4,
-                                       username=username,
-                                       session_label=session_label,
-                                       messages_list=messages_list)
-
-            except Exception as e:
-                flash(f"❌ Decryption error: {e}")
-                return render_template("read_messages.html", step=3,
-                                       username=username, from_user=from_user, session_labels=[session_label])
-
-    # GET request or fallback → start at step 1
-    return render_template("read_messages.html", step=1)
-
-from api import api as api_bp
-app.register_blueprint(api_bp)
+# ----------------------------
+# Expose helpers to other modules that import from app
+# ----------------------------
+# (Only if you still import these from routes.py; otherwise you already moved them to helpers.py)
+# from helpers import json_error, log_event  # if you keep them in helpers.py, ignore the defs above.
