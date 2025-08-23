@@ -49,10 +49,14 @@ rds = redis.from_url(REDIS_URL, decode_responses=True)
 # ----------------------------
 # Register the API blueprint
 # ----------------------------
-# The blueprint object "api" is created in api/__init__.py, and routes are in api/routes.py
+# API blueprint
 from api import api as api_bp
 limiter.limit("100 per minute")(api_bp)
-app.register_blueprint(api_bp)
+app.register_blueprint(api_bp, url_prefix="/api")
+
+# UI blueprint
+from ui import ui as ui_bp
+app.register_blueprint(ui_bp)
 
 # ----------------------------
 # Request ID + simple logging
